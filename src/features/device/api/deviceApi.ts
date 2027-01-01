@@ -6,6 +6,8 @@ import type {
   Device,
   DeviceBindingUnbindRequest,
   DeviceBindingVO,
+  DeviceCertIssueRequest,
+  DeviceCertVO,
   DeviceControlRequest,
   DeviceCreateRequest,
   DeviceDetailVO,
@@ -54,6 +56,18 @@ export const deviceApi = {
     request<Device>({
       url: `/admin/devices/${id}`,
       method: 'get',
+    }),
+
+  /**
+   * POST /admin/devices/{mac}/cert/issue —— 上传 CSR 文本并签发设备证书。
+   * 注意：路径参数是设备 MAC（12 位大写 hex），不是数据库主键 id；
+   * CSR 文本需保留 BEGIN/END 行与换行，后端据此校验签名与 CN(MAC)。
+   */
+  issueDeviceCert: (mac: string, data: DeviceCertIssueRequest) =>
+    request<DeviceCertVO>({
+      url: `/admin/devices/${encodeURIComponent(mac)}/cert/issue`,
+      method: 'post',
+      data,
     }),
 
   /** POST /admin/devices —— 错误码 4204（MAC 格式）/4212（MAC 已存在）。 */

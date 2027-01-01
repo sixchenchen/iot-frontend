@@ -48,6 +48,77 @@
           :live="realtimeConnected"
           mode="admin"
         />
+
+        <!-- ==================== 设备证书（CSR 签发） ==================== -->
+        <div class="cert-block">
+          <div class="section-header">
+            <h4>设备证书</h4>
+            <el-tag :type="certStatusTagType" size="small">{{ certStatusText }}</el-tag>
+          </div>
+
+          <!-- 已签发：展示证书信息 + 下载/复制 -->
+          <template v-if="certInfo">
+            <el-descriptions :column="3" border size="small">
+              <el-descriptions-item label="设备 MAC">{{ certInfo.deviceId }}</el-descriptions-item>
+              <el-descriptions-item label="证书序列号">{{ certInfo.serialNumber }}</el-descriptions-item>
+              <el-descriptions-item label="状态">{{ CERT_STATUS_LABELS[certInfo.status] }}</el-descriptions-item>
+              <el-descriptions-item label="生效时间">
+                {{ formatDateTime(certInfo.validFrom) }}
+              </el-descriptions-item>
+              <el-descriptions-item label="失效时间">
+                {{ formatDateTime(certInfo.validTo) }}
+              </el-descriptions-item>
+              <el-descriptions-item label="证书文件">{{ certDownloadName }}</el-descriptions-item>
+            </el-descriptions>
+            <div class="cert-actions">
+              <el-button type="primary" @click="downloadCert">下载证书</el-button>
+              <el-button @click="handleCopyCert">复制证书文本</el-button>
+              <el-button type="warning" plain @click="startReissue">重新签发</el-button>
+            </div>
+            <el-alert
+              class="cert-alert"
+              type="info"
+              :closable="false"
+              show-icon
+              title="私钥始终保存在设备端，前端不会接触；下载的 .crt 可直接交给硬件工程师烧录。"
+            />
+          </template>
+
+          <!-- 待签发 / 已吊销：上传 CSR 后签发 -->
+          <template v-else>
+            <el-alert
+              v-if="certRevoked"
+              class="cert-alert"
+              type="error"
+              :closable="false"
+              show-icon
+              title="该设备证书已吊销，请重新上传 CSR 签发新证书。"
+            />
+            <div class="cert-upload">
+              <input
+                ref="csrInputRef"
+                type="file"
+                accept=".csr,.pem,.txt"
+                class="cert-file-input"
+                @change="handleCsrChange"
+              />
+              <el-button :icon="Upload" @click="pickCsrFile">选择 CSR 文件</el-button>
+              <span class="cert-file-name">{{ csrFileName || '尚未选择 CSR 文件' }}</span>
+              <el-button v-if="csrPem" link @click="clearCsr">清除</el-button>
+              <el-button
+                type="primary"
+                :loading="certIssuing"
+                :disabled="!csrPem"
+                @click="submitCert"
+              >
+                签发证书
+              </el-button>
+            </div>
+            <div class="cert-hint">
+              请上传硬件工程师提供的 .csr 文件；CSR 的 CN 必须与设备 MAC 一致，前端不生成密钥对。
+            </div>
+          </template>
+        </div>
       </template>
 
       <div class="bindings-block">
@@ -134,7 +205,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowLeft } from '@element-plus/icons-vue'
+import { ArrowLeft, Upload } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { deviceApi } from '@/features/device/api/deviceApi'
 import DeviceControlDialog from '@/components/device/DeviceControlDialog.vue'
@@ -144,8 +215,19 @@ import type {
   AdminDeviceUpdateRequest,
   Device,
   DeviceBindingVO,
+  DeviceCertStatus,
+  DeviceCertVO,
 } from '@/types/device'
 import { formatDateTime, formatUptime, isDeviceOnline } from '@/utils/device'
+import {
+  CERT_STATUS_LABELS,
+  CERT_STATUS_TAG_TYPES,
+  certFileName,
+  isCsrPem,
+  readCsrFile,
+} from '@/utils/cert'
+import { copyText } from '@/utils/clipboard'
+import { downloadBlob } from '@/utils/download'
 import { useAuthStore } from '@/stores/useAuthStore'
 import ColumnSettings from '@/components/common/ColumnSettings.vue'
 import { useColumnSettings, type ColumnOption } from '@/composables/useColumnSettings'
@@ -190,6 +272,29 @@ const online = computed(() => isDeviceOnline(detail.value?.online))
 const realtimeStates = computed(() => realtimeStore.getStates(detail.value?.deviceId ?? ''))
 const realtimeConnected = computed(() => realtimeStore.connectionStatus === 'connected')
 const canUnbind = computed(() => authStore.hasPermission('device:unbind'))
+
+// ==================== 设备证书（CSR 签发） ====================
+/**
+ * 后端当前只提供「签发」接口，没有「按 MAC 查证书」接口，
+ * 因此签发结果只保存在当前页面内存中（刷新后回到待签发状态），
+ * 不写入 localStorage，避免把证书当作可信持久状态。
+ */
+const certInfo = ref<DeviceCertVO | null>(null)
+const certIssuing = ref(false)
+const certRevoked = ref(false)
+const csrInputRef = ref<HTMLInputElement>()
+const csrFileName = ref('')
+const csrPem = ref('')
+
+const certStatus = computed<DeviceCertStatus>(() => {
+  if (certInfo.value) return certInfo.value.status
+  return certRevoked.value ? 'REVOKED' : 'PENDING_CERT'
+})
+const certStatusText = computed(() => CERT_STATUS_LABELS[certStatus.value])
+const certStatusTagType = computed(() => CERT_STATUS_TAG_TYPES[certStatus.value])
+const certDownloadName = computed(() =>
+  certFileName(certInfo.value?.deviceId || detail.value?.deviceId || ''),
+)
 
 const goBack = () => {
   router.push({ name: 'DeviceManage' })
@@ -305,6 +410,88 @@ const handleCommandSuccess = () => {
   ElMessage.success('指令已提交')
 }
 
+// ==================== 证书签发交互 ====================
+const pickCsrFile = () => {
+  csrInputRef.value?.click()
+}
+
+const handleCsrChange = async (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  // 立即清空 value，允许用户重新选择同一个文件（否则 change 不再触发）。
+  input.value = ''
+  if (!file) return
+
+  try {
+    const text = await readCsrFile(file)
+    if (!isCsrPem(text)) {
+      ElMessage.error('文件内容不是有效的 CSR（需包含 BEGIN/END CERTIFICATE REQUEST）')
+      return
+    }
+    csrPem.value = text
+    csrFileName.value = file.name
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : 'CSR 文件读取失败')
+  }
+}
+
+const clearCsr = () => {
+  csrPem.value = ''
+  csrFileName.value = ''
+}
+
+const submitCert = async () => {
+  const mac = detail.value?.deviceId
+  if (!mac) return
+  if (!csrPem.value || !isCsrPem(csrPem.value)) {
+    ElMessage.warning('请先选择有效的 CSR 文件')
+    return
+  }
+
+  certIssuing.value = true
+  try {
+    const res = await deviceApi.issueDeviceCert(mac, { csrPem: csrPem.value })
+    if (!res?.certPem) throw new Error('后端返回的证书内容为空')
+    certInfo.value = res
+    certRevoked.value = false
+    clearCsr()
+    ElMessage.success(`证书签发成功，序列号 ${res.serialNumber}`)
+  } catch {
+    // 400/403/500 的具体原因由后端 message 经统一请求层透传提示
+  } finally {
+    certIssuing.value = false
+  }
+}
+
+const downloadCert = () => {
+  const cert = certInfo.value
+  if (!cert?.certPem) return
+  const mac = cert.deviceId || detail.value?.deviceId || ''
+  downloadBlob(new Blob([cert.certPem], { type: 'application/x-pem-file' }), certFileName(mac))
+}
+
+const handleCopyCert = async () => {
+  const cert = certInfo.value
+  if (!cert?.certPem) return
+  const copied = await copyText(cert.certPem)
+  if (copied) ElMessage.success('证书文本已复制')
+  else ElMessage.error('复制失败，请改用「下载证书」')
+}
+
+const startReissue = () => {
+  ElMessageBox.confirm(
+    '重新签发会使设备当前证书失效，请确认设备可以停机并重新烧录新证书。',
+    '重新签发证书',
+    { confirmButtonText: '继续签发', cancelButtonText: '取消', type: 'warning' },
+  )
+    .then(() => {
+      certInfo.value = null
+      certRevoked.value = false
+      clearCsr()
+    })
+    .catch(() => undefined)
+}
+
 onMounted(async () => {
   realtimeStore.connect()
   await refresh()
@@ -344,6 +531,45 @@ onUnmounted(() => {
 }
 .bindings-block {
   margin-top: 24px;
+}
+
+/* ==================== 设备证书 ==================== */
+.cert-block {
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid #ebeef5;
+}
+.cert-upload {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+/* 隐藏原生 file input，由「选择 CSR 文件」按钮触发，保证样式统一 */
+.cert-file-input {
+  display: none;
+}
+.cert-file-name {
+  font-size: 13px;
+  color: #606266;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cert-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.cert-alert {
+  margin-top: 12px;
+}
+.cert-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #909399;
 }
 .section-header {
   display: flex;

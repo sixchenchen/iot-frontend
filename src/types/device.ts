@@ -138,3 +138,30 @@ export interface UserDeviceUpdateRequest {
 export interface DeviceBindingUnbindRequest {
   userId: number
 }
+
+/**
+ * 设备证书状态（后端 cert 流程）。
+ * - PENDING_CERT：待签发（设备已注册但还没有证书）
+ * - CERT_ISSUED：已签发
+ * - REVOKED：已吊销（后端后续能力，前端先占位展示）
+ */
+export type DeviceCertStatus = 'PENDING_CERT' | 'CERT_ISSUED' | 'REVOKED'
+
+/** POST /admin/devices/{mac}/cert/issue 的请求体：CSR 文件完整文本。 */
+export interface DeviceCertIssueRequest {
+  csrPem: string
+}
+
+/**
+ * POST /admin/devices/{mac}/cert/issue 的响应。
+ * certPem 是 CA 签发后的设备证书，前端只负责展示与下载，永远不接触私钥。
+ */
+export interface DeviceCertVO {
+  deviceId: string
+  certPem: string
+  serialNumber: string
+  /** yyyy-MM-ddTHH:mm:ss */
+  validFrom: string
+  validTo: string
+  status: DeviceCertStatus
+}
